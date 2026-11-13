@@ -1,10 +1,11 @@
 #!/usr/bin/env python
 
 __author__ = 'Francesco Asnicar (f.asnicar@unitn.it)'
-__version__ = '0.3.12'
-__date__ = '18 August 2026'
+__version__ = '0.3.14'
+__date__ = '14 September 2026'
 
 import os
+import re
 import sys
 import bz2
 import gzip
@@ -48,7 +49,7 @@ def read_params():
     parser.add_argument('-p', '--paired_end', action='store_true', help="Indicates paired-end sequencing")
     parser.add_argument('-k', '--keep_intermediate', action='store_true', help="Keep intermediate files")
     parser.add_argument('-x', '--bowtie2_indexes', default=DEFAULT_bowtie2_indexes, help=f"Path to Bowtie2 indexes (default: {DEFAULT_bowtie2_indexes})")
-    parser.add_argument('--qc', default='', choices=CHOICES_qc, help=f"Quality control tool to use (default: {DEFAULT_qc})")
+    parser.add_argument('--qc', default=DEFAULT_qc, choices=CHOICES_qc, help=f"Quality control tool to use (default: {DEFAULT_qc})")
 
     rm_conts = parser.add_argument_group(title="Remove contaminants", description="Parameters to select which contamint genomes to remove.")
     rm_conts.add_argument('--rm_hsap', action='store_true', help="Remove Homo sapiens (hg19)")
@@ -145,10 +146,38 @@ def run_cat_stats(output_dir, stat_files, final_output_file, dry_run=False):
 def get_files(input_dir, extension, forward, reverse):
     logger.info("Retrieving input files.")
     logger.debug(f"Input directory: {input_dir}, Extension: {extension}, Forward: {forward}, Reverse: {reverse}")
-    forward_files = sorted(glob.glob(os.path.join(input_dir, f"*{forward}*{extension}")))
-    reverse_files = sorted(glob.glob(os.path.join(input_dir, f"*{reverse}*{extension}")))
+
+    all_files = sorted(glob.glob(os.path.join(input_dir, f"*{extension}")))
+
+    # forward and reverse must not be immediately followed by another digit if they do not end with a non-alphanumeric charcater, otherwise use them as they are
+    forward_re = re.compile(rf"{re.escape(forward)}(?!\d)" if forward[-1].isalnum() else re.escape(forward))
+    reverse_re = re.compile(rf"{re.escape(reverse)}(?!\d)" if reverse[-1].isalnum() else re.escape(reverse))
+
+    forward_files, reverse_files, unmatched= [], [], []
+    for f in all_files:
+        base = os.path.basename(f)
+        f_matches = list(forward_re.finditer(base))
+        r_matches = list(reverse_re.finditer(base))
+        f_pos = f_matches[-1].start() if f_matches else -1
+        r_pos = r_matches[-1].start() if r_matches else -1
+
+        if f_pos == -1 and r_pos == -1:
+            unmatched(base)
+        elif f_pos > r_pos:
+            forward_files.append(f)
+        else:
+            reverse_files.append(f)
+
+    if unmatched:
+        log_and_exit(f"Found {len(unmatched)} file(s) with extension '{extension}' that match neither "
+                     f"forward ('{forward}') nor reverse ('{reverse}') with identifiers: {unmatched}")
+
     if not forward_files or not reverse_files:
         log_and_exit("No forward or reverse read files found in the input directory.")
+
+    if len(forward_files) != len(reverse_files):
+        log_and_exit(f"Mismatched number of forward ({forward_files}) and reverse ({reverse_files}) read files found.")
+
     logger.debug(f"Forward files: {forward_files}, Reverse files: {reverse_files}")
     return forward_files, reverse_files
 
@@ -238,12 +267,32 @@ def quality_control__fastp(input_files, output_dir, dry_run=False, nproc=1):
     input_R2 = [i for i in input_files if '_R2' in os.path.basename(i)][0]
     trimmed_R1 = os.path.join(output_dir, os.path.basename(input_R1).replace('.fastq', '_trimmed.fq'))
     trimmed_R2 = os.path.join(output_dir, os.path.basename(input_R2).replace('.fastq', '_trimmed.fq'))
+
+    ### CAMI III - MORE GENERAL FOR METAGENOMES
+    #cmd = (
+    #    f"fastp --in1 {input_R1} --in2 {input_R2} "
+    #    "--detect_adapter_for_pe --average_qual 25 --qualified_quality_phred 20 --length_required 75 "
+    #    "--n_base_limit 2 --trim_poly_g --trim_poly_x --low_complexity_filter --verbose "
+    #    f"--out1 {trimmed_R1} --out2 {trimmed_R2}"
+    #)
+
+    ## Veronica Tolosa samples
+    #cmd = (
+    #    f"fastp --in1 {input_R1} --in2 {input_R2} "
+    #    "--adapter_sequence AAGTCGGAGGCCAAGCGGTCTTAGGAAGACAA --adapter_sequence_r2 AAGTCGGATCGTAGCCATGTCGTTCTGTGAGCCAAGGAGTTG "  # specific adapters for Veronica Tolosa samples
+    #    "--average_qual 25 --qualified_quality_phred 20 --length_required 75 --n_base_limit 2 "
+    #    "--trim_poly_g --trim_poly_x --low_complexity_filter --verbose "
+    #    f"--out1 {trimmed_R1} --out2 {trimmed_R2}"
+    #)
+
+    ## RNA COMMAND
     cmd = (
         f"fastp --in1 {input_R1} --in2 {input_R2} "
         "--detect_adapter_for_pe --average_qual 25 --qualified_quality_phred 20 --length_required 50 --n_base_limit 2 "
         "--trim_poly_g --trim_poly_x --low_complexity_filter --verbose "
         f"--out1 {trimmed_R1} --out2 {trimmed_R2}"
     )
+
     execute_command(cmd, dry_run)
     if not os.path.isfile(trimmed_R1) or not os.path.isfile(trimmed_R2):
         log_and_exit(f"Quality control failed for {input_file}.")
